@@ -22,3 +22,8 @@ data/interaction_metadata.jsonl
 .idea/
 .DS_Store
 Thumbs.db
+voicenv/
+.env
+__pycache__/
+*.pyc
+out.wav

@@ -141,3 +141,24 @@ class TriageConfig:
 
 
 TRIAGE = TriageConfig()
+
+
+from typing import Optional
+
+@dataclass(frozen=True)
+class VoiceConfig:
+    mic_rate: int = 16_000
+    vad_chunk: int = 512            # silero ko 16kHz pe exactly 512 samples chahiye
+    vad_threshold: float = 0.5
+    end_silence_ms: int = 600       # kam = fast but beech me kat sakta hai
+    min_utterance_ms: int = 300
+    stt_model: str = "small"        # tiny/base/small/medium/large-v3
+    stt_language: Optional[str] = None   # None = auto, ya "en"/"hi"
+    stt_compute: str = "int8"       # CPU; GPU pe auto float16
+    fish_model: str = "s2.1-pro"
+    fish_rate: int = 24_000
+    filler_after_s: float = 0.8
+    filler_text: str = "Let me check that for you."
+    max_input_chars: int = 500
+
+VOICE = VoiceConfig()
