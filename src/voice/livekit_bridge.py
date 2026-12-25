@@ -125,6 +125,11 @@ class LiveKitCallSession:
         self._turn_task: Optional[asyncio.Task] = None
         self._stream_tasks: list[asyncio.Task] = []
         self._done = asyncio.Event()
+        self._greeted = False
+
+    @staticmethod
+    def _log(msg: str) -> None:
+        print(msg, flush=True)
 
     async def run(self) -> None:
         lk_url = os.getenv("LIVEKIT_URL", "").strip()
@@ -146,6 +151,9 @@ class LiveKitCallSession:
             if track.kind == rtc.TrackKind.KIND_AUDIO:
                 t = asyncio.create_task(self._consume_audio(track))
                 self._stream_tasks.append(t)
+                if not self._greeted:
+                    self._greeted = True
+                    self._start_tts(DEFAULT_GREETING)
 
         @self.room.on("participant_disconnected")
         def on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
@@ -161,16 +169,14 @@ class LiveKitCallSession:
             "agent-voice", self.audio_source
         )
         await self.room.local_participant.publish_track(local_track)
-        print(f"[livekit] agent joined room={self.room_name}")
-
-        self._start_tts(DEFAULT_GREETING)
+        self._log(f"[livekit] agent joined room={self.room_name}")
 
         try:
             await self._done.wait()
         finally:
             await self._cancel_active_tasks()
             await self.room.disconnect()
-            print(f"[livekit] agent left room={self.room_name}")
+            self._log(f"[livekit] agent left room={self.room_name}")
 
     async def _consume_audio(self, track: rtc.Track) -> None:
         stream = rtc.AudioStream(
@@ -219,10 +225,10 @@ class LiveKitCallSession:
             if len(text) > VOICE.max_input_chars:
                 text = text[: VOICE.max_input_chars]
 
-            print(f"[livekit] caller: {text}")
+            self._log(f"[livekit] caller: {text}")
             guard = check_input(text)
             if not guard.allowed:
-                print(f"[livekit] guardrail blocked ({guard.reason})")
+                self._log(f"[livekit] guardrail blocked ({guard.reason})")
                 if guard.reply:
                     self._start_tts(guard.reply)
                 return
@@ -244,7 +250,7 @@ class LiveKitCallSession:
             resp = result.get("final_response", {})
             answer = resp.get("answer", "")
             spoken = to_speech(answer) or "I'm sorry, I didn't catch a response for that."
-            print(f"[livekit] agent ({resp.get('classification')}): {spoken}")
+            self._log(f"[livekit] agent ({resp.get('classification')}): {spoken}")
 
             if self._tts_task and not self._tts_task.done():
                 await self._tts_task
@@ -252,7 +258,7 @@ class LiveKitCallSession:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            print(f"[livekit] turn error: {exc}")
+            self._log(f"[livekit] turn error: {exc}")
 
     async def _filler_loop(self, done_event: asyncio.Event) -> None:
         fillers = (VOICE.filler_text, *FOLLOWUP_FILLERS)
@@ -283,8 +289,10 @@ class LiveKitCallSession:
 
     async def _speak(self, text: str) -> None:
         if self.runtime.tts is None:
-            print(f"[livekit] FISH_API_KEY not set; skipping TTS for: {text}")
+            self._log(f"[livekit] TTS not configured; skipping: {text}")
             return
+
+        self._log(f"[livekit] speaking: {text}")
 
         pcm_rem = b""
         try:
@@ -307,7 +315,7 @@ class LiveKitCallSession:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            print(f"[livekit] TTS error: {exc}")
+            self._log(f"[livekit] TTS error: {exc}")
 
     async def _cancel_active_tasks(self) -> None:
         for task in (self._turn_task, self._tts_task, *self._stream_tasks):

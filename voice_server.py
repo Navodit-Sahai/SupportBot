@@ -154,6 +154,7 @@ _CALL_UI_HTML = """<!doctype html>
         });
 
         await room.connect(data.url, data.token);
+        await room.startAudio();
         await room.localParticipant.setMicrophoneEnabled(true);
 
         btn.textContent = "End Call";
