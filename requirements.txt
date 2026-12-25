@@ -11,4 +11,6 @@ uvicorn[standard]>=0.32.0
 livekit>=0.17.0
 livekit-api>=0.7.0
 python-multipart>=0.0.9
+edge-tts>=6.1.0
+miniaudio>=1.61
 pytest

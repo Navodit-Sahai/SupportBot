@@ -1,8 +1,8 @@
-"""Text-to-Speech backends: Groq Orpheus (free tier, WAV) and Fish Audio."""
+"""Text-to-Speech backends: Groq Orpheus, EdgeTTS (unlimited free), and Fish Audio."""
 from __future__ import annotations
 
+import asyncio
 import io
-import os
 import re
 import wave
 from typing import AsyncIterator, Optional
@@ -16,6 +16,7 @@ FISH_URL = "wss://api.fish.audio/v1/tts/live"
 GROQ_TTS_URL = "https://api.groq.com/openai/v1/audio/speech"
 DEFAULT_GROQ_TTS_MODEL = "canopylabs/orpheus-v1-english"
 DEFAULT_GROQ_TTS_VOICE = "hannah"
+DEFAULT_EDGE_VOICE = "en-US-AriaNeural"
 _SENT = re.compile(r"(?<=[.!?।])\s+")
 
 
@@ -47,8 +48,46 @@ def _decode_wav_to_pcm16(wav_bytes: bytes, target_rate: int) -> bytes:
     return pcm.tobytes()
 
 
+class EdgeTTS:
+    """Unlimited free Microsoft Edge neural TTS decoded to PCM16 via miniaudio."""
+
+    def __init__(
+        self, voice: str = DEFAULT_EDGE_VOICE, sample_rate: int = 24_000
+    ) -> None:
+        self.voice = voice
+        self.sr = sample_rate
+
+    async def stream(self, text: str) -> AsyncIterator[bytes]:
+        import edge_tts
+        import miniaudio
+
+        cleaned = text.strip()
+        if not cleaned:
+            return
+
+        mp3_buf = bytearray()
+        comm = edge_tts.Communicate(cleaned, self.voice)
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                mp3_buf.extend(chunk["data"])
+
+        if not mp3_buf:
+            return
+
+        decoded = await asyncio.to_thread(
+            miniaudio.decode,
+            bytes(mp3_buf),
+            output_format=miniaudio.SampleFormat.SIGNED16,
+            nchannels=1,
+            sample_rate=self.sr,
+        )
+        pcm = decoded.samples.tobytes()
+        for i in range(0, len(pcm), 4800):
+            yield pcm[i : i + 4800]
+
+
 class GroqTTS:
-    """Free-tier Groq Orpheus TTS over HTTPS, streamed sentence-by-sentence."""
+    """Groq Orpheus TTS (1 request per turn to save RPM, with EdgeTTS fallback)."""
 
     def __init__(
         self,
@@ -61,32 +100,41 @@ class GroqTTS:
         self.model = model
         self.voice = voice
         self.sr = sample_rate
+        self._fallback = EdgeTTS(sample_rate=sample_rate)
 
     async def stream(self, text: str) -> AsyncIterator[bytes]:
-        sentences = [s.strip() for s in _SENT.split(text) if s.strip()]
-        if not sentences:
+        cleaned = text.strip()
+        if not cleaned:
             return
 
         headers = {
             "Authorization": f"Bearer {self.key}",
             "Content-Type": "application/json",
         }
+        payload = {
+            "model": self.model,
+            "voice": self.voice,
+            "input": cleaned,
+            "response_format": "wav",
+        }
         async with httpx.AsyncClient(timeout=30.0) as client:
-            for sentence in sentences:
-                payload = {
-                    "model": self.model,
-                    "voice": self.voice,
-                    "input": sentence,
-                    "response_format": "wav",
-                }
-                resp = await client.post(GROQ_TTS_URL, json=payload, headers=headers)
-                if resp.status_code >= 400:
-                    raise TTSError(
-                        f"Groq TTS error ({resp.status_code}): {resp.text}"
-                    )
-                pcm = _decode_wav_to_pcm16(resp.content, self.sr)
-                for i in range(0, len(pcm), 4800):  # ~100ms slices at 24kHz PCM16
-                    yield pcm[i : i + 4800]
+            resp = await client.post(GROQ_TTS_URL, json=payload, headers=headers)
+
+        if resp.status_code in (400, 429):
+            print(
+                f"[tts] Groq TTS ({resp.status_code}), falling back to EdgeTTS",
+                flush=True,
+            )
+            async for chunk in self._fallback.stream(cleaned):
+                yield chunk
+            return
+
+        if resp.status_code >= 400:
+            raise TTSError(f"Groq TTS error ({resp.status_code}): {resp.text}")
+
+        pcm = _decode_wav_to_pcm16(resp.content, self.sr)
+        for i in range(0, len(pcm), 4800):  # ~100ms slices at 24kHz PCM16
+            yield pcm[i : i + 4800]
 
 
 class FishTTS:
@@ -107,8 +155,6 @@ class FishTTS:
         )
 
     async def stream(self, text: str):
-        import asyncio
-
         req = {
             "text": "",
             "format": "pcm",
