@@ -1,7 +1,21 @@
-import asyncio, re
-import ormsgpack, websockets
+"""Text-to-Speech backends: Groq Orpheus (free tier, WAV) and Fish Audio."""
+from __future__ import annotations
 
-URL = "wss://api.fish.audio/v1/tts/live"
+import io
+import os
+import re
+import wave
+from typing import AsyncIterator, Optional
+
+import httpx
+import numpy as np
+import ormsgpack
+import websockets
+
+FISH_URL = "wss://api.fish.audio/v1/tts/live"
+GROQ_TTS_URL = "https://api.groq.com/openai/v1/audio/speech"
+DEFAULT_GROQ_TTS_MODEL = "canopylabs/orpheus-v1-english"
+DEFAULT_GROQ_TTS_VOICE = "hannah"
 _SENT = re.compile(r"(?<=[.!?।])\s+")
 
 
@@ -9,20 +23,111 @@ class TTSError(RuntimeError):
     pass
 
 
+def _decode_wav_to_pcm16(wav_bytes: bytes, target_rate: int) -> bytes:
+    """Extract mono PCM16 bytes from WAV and resample to target_rate if needed."""
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        channels = wf.getnchannels()
+        src_rate = wf.getframerate()
+        sampwidth = wf.getsampwidth()
+        raw = wf.readframes(wf.getnframes())
+
+    if sampwidth != 2:
+        raise TTSError(f"Unsupported WAV sample width: {sampwidth}")
+
+    pcm = np.frombuffer(raw, dtype=np.int16)
+    if channels > 1:
+        pcm = pcm.reshape(-1, channels).mean(axis=1).astype(np.int16)
+
+    if src_rate != target_rate and pcm.size > 0:
+        new_len = max(1, int(round(pcm.size * target_rate / src_rate)))
+        x_old = np.linspace(0.0, 1.0, pcm.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
+        pcm = np.interp(x_new, x_old, pcm.astype(np.float32)).astype(np.int16)
+
+    return pcm.tobytes()
+
+
+class GroqTTS:
+    """Free-tier Groq Orpheus TTS over HTTPS, streamed sentence-by-sentence."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_GROQ_TTS_MODEL,
+        voice: str = DEFAULT_GROQ_TTS_VOICE,
+        sample_rate: int = 24_000,
+    ) -> None:
+        self.key = api_key
+        self.model = model
+        self.voice = voice
+        self.sr = sample_rate
+
+    async def stream(self, text: str) -> AsyncIterator[bytes]:
+        sentences = [s.strip() for s in _SENT.split(text) if s.strip()]
+        if not sentences:
+            return
+
+        headers = {
+            "Authorization": f"Bearer {self.key}",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for sentence in sentences:
+                payload = {
+                    "model": self.model,
+                    "voice": self.voice,
+                    "input": sentence,
+                    "response_format": "wav",
+                }
+                resp = await client.post(GROQ_TTS_URL, json=payload, headers=headers)
+                if resp.status_code >= 400:
+                    raise TTSError(
+                        f"Groq TTS error ({resp.status_code}): {resp.text}"
+                    )
+                pcm = _decode_wav_to_pcm16(resp.content, self.sr)
+                for i in range(0, len(pcm), 4800):  # ~100ms slices at 24kHz PCM16
+                    yield pcm[i : i + 4800]
+
+
 class FishTTS:
-    """Har turn ke liye ek naya socket. Barge-in = generator cancel = socket band.
-    Isse purane turn ke late frames agle turn me leak nahi ho sakte."""
-    def __init__(self, api_key, reference_id=None, model="s2.1-pro", sample_rate=24_000):
-        self.key, self.ref, self.model, self.sr = api_key, reference_id, model, sample_rate
+    """Har turn ke liye ek naya socket. Barge-in = generator cancel = socket band."""
+
+    def __init__(
+        self,
+        api_key: str,
+        reference_id: Optional[str] = None,
+        model: str = "s2.1-pro",
+        sample_rate: int = 24_000,
+    ) -> None:
+        self.key, self.ref, self.model, self.sr = (
+            api_key,
+            reference_id,
+            model,
+            sample_rate,
+        )
 
     async def stream(self, text: str):
-        req = {"text": "", "format": "pcm", "sample_rate": self.sr, "latency": "low",
-               "chunk_length": 100, "min_chunk_length": 10, "normalize": True}
+        import asyncio
+
+        req = {
+            "text": "",
+            "format": "pcm",
+            "sample_rate": self.sr,
+            "latency": "low",
+            "chunk_length": 100,
+            "min_chunk_length": 10,
+            "normalize": True,
+        }
         if self.ref:
             req["reference_id"] = self.ref
         ws = await websockets.connect(
-            URL, max_size=None,
-            additional_headers={"Authorization": f"Bearer {self.key}", "model": self.model})
+            FISH_URL,
+            max_size=None,
+            additional_headers={
+                "Authorization": f"Bearer {self.key}",
+                "model": self.model,
+            },
+        )
         sender = None
         try:
             await ws.send(ormsgpack.packb({"event": "start", "request": req}))
@@ -44,8 +149,8 @@ class FishTTS:
             await ws.close()
 
     @staticmethod
-    async def _send(ws, text):
+    async def _send(ws, text: str):
         for s in (x.strip() for x in _SENT.split(text) if x.strip()):
             await ws.send(ormsgpack.packb({"event": "text", "text": s + " "}))
-            await ws.send(ormsgpack.packb({"event": "flush"}))   # har sentence turant synth
+            await ws.send(ormsgpack.packb({"event": "flush"}))
         await ws.send(ormsgpack.packb({"event": "stop"}))

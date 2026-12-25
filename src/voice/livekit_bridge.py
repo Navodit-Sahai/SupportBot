@@ -22,7 +22,13 @@ from src.guardrails.input_guard import check_input
 from src.state import new_state
 from src.voice.speech_format import to_speech
 from src.voice.stt import STT
-from src.voice.tts import FishTTS, TTSError
+from src.voice.tts import (
+    DEFAULT_GROQ_TTS_MODEL,
+    DEFAULT_GROQ_TTS_VOICE,
+    FishTTS,
+    GroqTTS,
+    TTSError,
+)
 from src.voice.vad import Endpointer
 
 DEFAULT_GREETING = "Hello! I'm your support assistant. How can I help you today?"
@@ -40,18 +46,36 @@ class VoiceRuntime:
     def __init__(self) -> None:
         self.graph = build_graph()
         self.stt = STT.from_config(VOICE)
+        groq_key = os.getenv("GROQ_API_KEY", "").strip()
         fish_key = os.getenv("FISH_API_KEY", "").strip()
         fish_ref = os.getenv("FISH_REFERENCE_ID", "").strip() or None
-        self.tts: Optional[FishTTS] = (
-            FishTTS(
+        tts_provider = os.getenv("TTS_PROVIDER", "groq").strip().lower()
+
+        if tts_provider == "fish" and fish_key:
+            self.tts: Optional[GroqTTS | FishTTS] = FishTTS(
                 api_key=fish_key,
                 reference_id=fish_ref,
                 model=VOICE.fish_model,
                 sample_rate=VOICE.fish_rate,
             )
-            if fish_key
-            else None
-        )
+        elif groq_key:
+            self.tts = GroqTTS(
+                api_key=groq_key,
+                model=os.getenv("GROQ_TTS_MODEL", DEFAULT_GROQ_TTS_MODEL).strip()
+                or DEFAULT_GROQ_TTS_MODEL,
+                voice=os.getenv("GROQ_TTS_VOICE", DEFAULT_GROQ_TTS_VOICE).strip()
+                or DEFAULT_GROQ_TTS_VOICE,
+                sample_rate=VOICE.fish_rate,
+            )
+        elif fish_key:
+            self.tts = FishTTS(
+                api_key=fish_key,
+                reference_id=fish_ref,
+                model=VOICE.fish_model,
+                sample_rate=VOICE.fish_rate,
+            )
+        else:
+            self.tts = None
 
 
 def create_livekit_token(
@@ -282,7 +306,7 @@ class LiveKitCallSession:
                 await self.audio_source.capture_frame(frame)
         except asyncio.CancelledError:
             raise
-        except TTSError as exc:
+        except Exception as exc:
             print(f"[livekit] TTS error: {exc}")
 
     async def _cancel_active_tasks(self) -> None:
